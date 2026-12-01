@@ -5,7 +5,9 @@ one item = one whole episode as policy updates every `stride` frames from a rand
 (a multiple of img_every, the frames with a stored image). Per update:
 
   images       Go2 front camera -> base_0_rgb, head D435 -> left_wrist_0_rgb, Piper wrist D435 ->
-               right_wrist_0_rgb (one arm; the slot names are openpi's)
+               right_wrist_0_rgb (one arm; the slot names are openpi's); data without a front camera
+               (prep_mmbench_hf.py): head -> base_0_rgb, left_wrist_0_rgb masked
+  prompt       meta prompt, or per episode prompts[ep_prompt] when the data has several tasks
   state        mm_labels.state_vector, quantile-normalised, in the prompt
   actions      UPPER head dims 0-9: commanded EEF position + rot6d + gripper of the next 50 frames
                in the body frame of the update; BASE head dims 0-3: commanded (vx, vy, yaw rate,
@@ -18,7 +20,14 @@ one item = one whole episode as policy updates every `stride` frames from a rand
                logged the pose of every configuration); Piper parallel gripper; legged base with
                the demonstrations' command limits
   affordance   [NAV, OBJ] in the current body frame (mm_labels.affordance)
+  goal         (real Go2Plus v3 data, prep_go2real.py) task target in the current body frame + validity; fm_weight =
+               decision_weight on the decision updates, 1 elsewhere (no goal columns: zeros / invalid / 1)
   slow text    frame_phase from phase_labels.npz; group = pen held (logged as an accuracy)
+  card swap    (v4 data, prep_go2real.py ep_dir) with probability swap_prob the card frames (< ep_card_until) come from an
+               other-colour episode of the same layout: goal_dir (other candidate -> target) is negated, the slow-text labels
+               name the other colour, the goal point is not supervised. Teacher forcing: step goal_tf = the episode's TRUE
+               [goal_dir, goal_valid] (the recorded actions' target), used instead of the prediction in the goal token on
+               swapped episodes and on a tf_prob share of the others (goal_tf_on)
 """
 
 import dataclasses
@@ -94,9 +103,15 @@ class Library:
 
 class MMInputs(_transforms.DataTransformFn):
     def __call__(self, data: dict) -> dict:
+        if "front" in data:
+            image = {"base_0_rgb": data["front"], "left_wrist_0_rgb": data["head"], "right_wrist_0_rgb": data["wrist"]}
+            mask = {"base_0_rgb": np.True_, "left_wrist_0_rgb": np.True_, "right_wrist_0_rgb": np.True_}
+        else:  # head + wrist only
+            image = {"base_0_rgb": data["head"], "left_wrist_0_rgb": np.zeros_like(data["head"]), "right_wrist_0_rgb": data["wrist"]}
+            mask = {"base_0_rgb": np.True_, "left_wrist_0_rgb": np.False_, "right_wrist_0_rgb": np.True_}
         out = {
-            "image": {"base_0_rgb": data["front"], "left_wrist_0_rgb": data["head"], "right_wrist_0_rgb": data["wrist"]},
-            "image_mask": {"base_0_rgb": np.True_, "left_wrist_0_rgb": np.True_, "right_wrist_0_rgb": np.True_},
+            "image": image,
+            "image_mask": mask,
             "state": np.asarray(data["state"], np.float32),
             "prompt": data["prompt"],
         }
@@ -114,7 +129,8 @@ def frame_transform(assets_dir: str):
 def unnormalize_actions(upper: np.ndarray, base: np.ndarray, stats) -> tuple[np.ndarray, np.ndarray]:
     """Head outputs (normalised) -> raw upper [H, 10] and base [H, 4]."""
     q01, q99 = np.asarray(stats["actions"].q01), np.asarray(stats["actions"].q99)
-    x = np.concatenate([np.asarray(upper)[:, :UPPER_DIMS], np.asarray(base)[:, :BASE_DIMS]], 1)
+    nb = len(q01) - UPPER_DIMS  # 4 (sim) or 5 (real Go2Plus: + pitch, prep_go2real.py)
+    x = np.concatenate([np.asarray(upper)[:, :UPPER_DIMS], np.asarray(base)[:, :nb]], 1)
     x = (x + 1.0) / 2.0 * (q99 - q01 + 1e-6) + q01
     return x[:, :UPPER_DIMS], x[:, UPPER_DIMS:]
 
@@ -173,22 +189,40 @@ def step_inputs(state, base_pos, base_yaw, prev, dt: float, lib: Library, state_
 
 class MMEpisodeSequences(torch.utils.data.Dataset):
     def __init__(self, data_dir: str, frame_transform, cfg, lib: Library, *, stride: int = 50, horizon: int = 50,
-                 train: bool = True):  # fmt: skip
+                 train: bool = True, decision_weight: float = 1.0, swap_prob: float = 0.0, tf_prob: float = 0.0):  # fmt: skip
         self.dir = data_dir
         self.meta = dict(np.load(f"{data_dir}/meta.npz"))
         self.tf, self.cfg, self.lib = frame_transform, cfg, lib
         self.stride, self.horizon, self.train = stride, horizon, train
+        self.decision_weight = decision_weight
         self.img_every = int(self.meta["img_every"])
         if stride % self.img_every:
             raise ValueError(f"stride {stride} is not a multiple of the stored image interval {self.img_every}")
         self.prompt = str(self.meta["prompt"])
-        self.ep_task = ["magicsim_mm"] * len(self.meta["ep_index"])
+        self.ep_prompt = ([str(self.meta["prompts"][j]) for j in self.meta["ep_prompt"]] if "ep_prompt" in self.meta
+                          else [self.prompt] * len(self.meta["ep_index"]))  # fmt: skip
+        self.ep_task = [str(t) for t in self.meta["ep_task"]] if "ep_task" in self.meta else ["magicsim_mm"] * len(self.meta["ep_index"])
+        self.cams = [k for k in ("front", "wrist", "head") if os.path.exists(f"{data_dir}/images_{k}.npy")]
         self.dt = stride / float(self.meta["fps"])
         self.desc = base_desc(self.meta["base_cmd"])
+        self.base_dims = int(self.meta["base_cmd"].shape[1])  # BASE_DIMS, or 5 for real data (+ pitch)
         pl = np.load(f"{data_dir}/phase_labels.npz")
         self.phase_frame, self.phase_text = pl["frame_phase"], pl["text_emb"]
         self.phase_texts = [str(t) for t in pl["texts"]]
         self.phase_group = pl["group"]
+        self.swap_id = pl["swap_id"] if "swap_id" in pl else None
+        self.swap_prob, self.tf_prob = swap_prob, tf_prob
+        m = self.meta
+        self.donors = [[] for _ in range(len(m["ep_index"]))]
+        if "ep_dir" in m and self.swap_id is not None:
+            for i in range(len(m["ep_index"])):
+                if not m["ep_dir_known"][i]:
+                    continue
+                other = [j for j in range(len(m["ep_index"])) if m["ep_card"][j] != m["ep_card"][i]]
+                same = [j for j in other if m["ep_layout"][j] == m["ep_layout"][i]]
+                self.donors[i] = same or [j for j in other if str(m["source"][j]).split("/")[0] == str(m["source"][i]).split("/")[0]]
+        elif swap_prob > 0:
+            raise ValueError(f"swap_prob > 0 needs prep_go2real.py v4 data (ep_dir, swap_id): {data_dir}")
         self._img = None
 
     def __len__(self):
@@ -198,27 +232,41 @@ class MMEpisodeSequences(torch.utils.data.Dataset):
         m = self.meta
         s0, n = int(m["ep_start"][i]), int(m["ep_len"][i])
         if self._img is None:  # opened lazily so every DataLoader worker has its own handle
-            self._img = {k: np.load(f"{self.dir}/images_{k}.npy", mmap_mode="r") for k in ("front", "wrist", "head")}
+            self._img = {k: np.load(f"{self.dir}/images_{k}.npy", mmap_mode="r") for k in self.cams}
         off = self.img_every * np.random.randint(self.stride // self.img_every) if self.train else 0
         frames = np.arange(off, n, self.stride)
+        donor = None
+        if self.train and self.donors[i] and np.random.rand() < self.swap_prob:
+            donor = int(np.random.choice(self.donors[i]))
+            d0, dn, du = int(m["ep_start"][donor]), int(m["ep_len"][donor]), int(m["ep_card_until"][donor])
+        tf_on = donor is not None or (self.train and np.random.rand() < self.tf_prob)
         obs, steps, base = [], [], []
         prev = None
         for t in frames:
             row = int(m["img_row"][s0 + t])
+            if donor is not None and t < int(m["ep_card_until"][i]):  # card swap: the other colour's card frames
+                td = min(int(t), du - 1, dn - 1) // self.img_every * self.img_every
+                row = int(m["img_row"][d0 + td])
             chunk = np.clip(np.arange(t, t + self.horizon), 0, n - 1)
             acts = np.concatenate([upper_chunk(m, s0, n, int(t), self.horizon), m["base_cmd"][s0 + chunk]], 1)
             raw = m["state"][s0 + t]
-            d = self.tf({**{k: v[row] for k, v in self._img.items()}, "state": raw, "actions": acts, "prompt": self.prompt})
+            d = self.tf({**{k: v[row] for k, v in self._img.items()}, "state": raw, "actions": acts, "prompt": self.ep_prompt[i]})
             b = np.zeros_like(d["actions"])
-            b[:, :BASE_DIMS] = d["actions"][:, UPPER_DIMS : UPPER_DIMS + BASE_DIMS]
+            b[:, : self.base_dims] = d["actions"][:, UPPER_DIMS : UPPER_DIMS + self.base_dims]
             d["actions"][:, UPPER_DIMS:] = 0.0
             base.append(b)
             obs.append(d)
             pos, yaw = m["pos"][s0 + t], float(m["yaw"][s0 + t])
             steps.append(step_inputs(raw, pos, yaw, prev, self.dt, self.lib, np.asarray(d["state"]), self.cfg, self.desc))
+            if "ep_dir" in m:  # teacher-forced goal token: the TRUE target of the recorded actions
+                gv = float(m["goal_valid"][s0 + t])
+                steps[-1]["goal_tf"] = np.array([*(m["ep_dir"][i] * m["ep_dir_known"][i]), gv], np.float32)
+                steps[-1]["goal_tf_on"] = np.bool_(tf_on)
             prev = (raw, pos, yaw)
         u = len(frames)
         ph = self.phase_frame[s0 + frames]
+        if donor is not None:
+            ph = np.where(ph >= 0, self.swap_id[np.maximum(ph, 0)], ph)
         labels = {
             "aff_point": m["aff_point"][s0 + frames].astype(np.float32),
             "aff_present": np.ones((u, 2), bool),
@@ -227,11 +275,26 @@ class MMEpisodeSequences(torch.utils.data.Dataset):
             "phase_id": np.maximum(ph, 0),
             "phase_present": ph >= 0,
         }
+        if "goal_point" in m:
+            labels["goal_point"] = m["goal_point"][s0 + frames].astype(np.float32)
+            labels["goal_valid"] = m["goal_valid"][s0 + frames].astype(bool)
+            labels["fm_weight"] = np.where(m["decision"][s0 + frames], self.decision_weight, 1.0).astype(np.float32)
+            labels["goal_pt_mask"] = labels["goal_valid"] & (donor is None)
+        else:
+            labels["goal_point"] = np.zeros((u, 3), np.float32)
+            labels["goal_valid"] = np.zeros(u, bool)
+            labels["fm_weight"] = np.ones(u, np.float32)
+            labels["goal_pt_mask"] = np.zeros(u, bool)
+        if "ep_dir" in m:
+            sign = -1.0 if donor is not None else 1.0
+            labels["goal_dir"] = np.tile(sign * m["ep_dir"][i], (u, 1)).astype(np.float32)
+            labels["goal_dir_known"] = labels["goal_valid"] & bool(m["ep_dir_known"][i])
+            labels["swapped"] = np.full(u, donor is not None)
         return {
             "obs": obs,
             "base_actions": np.stack(base),
             "step": {k: np.stack([s[k] for s in steps]) for k in steps[0]},
             "labels": labels,
             "episode": int(m["ep_index"][i]),
-            "task": "magicsim_mm",
+            "task": self.ep_task[i],
         }

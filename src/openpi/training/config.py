@@ -19,6 +19,7 @@ import openpi.models.pi0_fast as pi0_fast
 import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
+import openpi.policies.go2real_policy as go2real_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
@@ -279,6 +280,33 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
             data_transforms=data_transforms,
             model_transforms=model_transforms,
             action_sequence_keys=self.action_sequence_keys,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotGo2RealDataConfig(DataConfigFactory):
+    """Real Go2Plus + Piper teleop data (scripts/mobilebench/make_lerobot_go2real.py): absolute actions, three cameras."""
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack = _transforms.Group(
+            inputs=[
+                _transforms.RepackTransform(
+                    {
+                        "images": {"front": "observation.images.front", "head": "observation.images.head", "wrist": "observation.images.wrist"},
+                        "state": "observation.state",
+                        "actions": "action",
+                        "prompt": "prompt",
+                    }
+                )
+            ]
+        )
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack,
+            data_transforms=_transforms.Group(inputs=[go2real_policy.Go2RealInputs()], outputs=[go2real_policy.Go2RealOutputs()]),
+            model_transforms=ModelTransformFactory()(model_config),
+            action_sequence_keys=("action",),
         )
 
 
@@ -577,6 +605,27 @@ RMBENCH_TASKS = (
 )
 
 
+def _go2real_lora(task: str) -> TrainConfig:
+    """Plain pi0.5 LoRA baseline on one real Go2Plus task (LeRobot go2real/<task>_v2: the MobileBench v2 runs' episodes and
+    held-out split).  30k x 16 = 480k frames, as the MobileBench real-only run (10k steps)."""
+    lora = pi0_config.Pi0Config(pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora")
+    return TrainConfig(
+        name=f"pi05_go2real_{task}_lora",
+        model=lora,
+        data=LeRobotGo2RealDataConfig(repo_id=f"go2real/{task}_v2", base_config=DataConfig(prompt_from_task=True)),
+        freeze_filter=lora.get_freeze_filter(),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        num_train_steps=30_000,
+        batch_size=16,
+        num_workers=8,
+        log_interval=50,
+        save_interval=5000,
+        keep_period=10000,
+        wandb_enabled=False,
+        fsdp_devices=1,
+    )
+
+
 def _rmbench_task_lora(task: str) -> TrainConfig:
     lora = pi0_config.Pi0Config(pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora")
     return TrainConfig(
@@ -615,6 +664,7 @@ def _rmbench_task_lora(task: str) -> TrainConfig:
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
     *[_rmbench_task_lora(t) for t in RMBENCH_TASKS],
+    *[_go2real_lora(t) for t in ("cup_plate", "card_cube")],
     ###
     ### RMBench: single fixed-manipulation task (put_back_block), pi05 LoRA
     ###

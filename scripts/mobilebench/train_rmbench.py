@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import shutil
+import signal
 import sys
 import time
 
@@ -53,9 +54,9 @@ BASELINE_CONFIG = "pi05_rmbench_put_back_block_lora"
 CONFIG_FILES = {"v1.2": "mobilebench_config.json", "v1.11": "mobilebench_v111_config.json"}
 
 
-def mobilebench_config(arch: str = "v1.2"):
+def mobilebench_config(arch: str = "v1.2", goal: bool = False, goal_dir: bool = False):
     if arch == "v1.11":
-        return V111Config()
+        return V111Config(goal=goal or goal_dir, goal_dir=goal_dir)
     return MobileBenchConfig(
         num_end_effectors=2,  # aloha left + right
         action_workspace_tokens=16,  # pool the 128 library tokens before the action heads
@@ -162,7 +163,24 @@ def main():
         help="continue from <exp>/<step> of an earlier run: its trainable.safetensors (EMA weights) initialise the "
         "model and the EMA shadow; optimizer, LR schedule (warmup + cosine) and step counter start fresh.",
     )  # fmt: skip
+    ap.add_argument("--library_from_data", action="store_true",
+                    help="magicsim_mm: build the workspace library from the data even with --init_ckpt (sim init -> real data)")
+    ap.add_argument("--goal", action="store_true", help="v1.11 goal head + goal token in Z_t (real Go2Plus v3 data)")
+    ap.add_argument("--goal_dir", action="store_true",
+                    help="v4: goal head + direction other candidate -> target, teacher-forced goal token (implies --goal)")
+    ap.add_argument("--swap_prob", type=float, default=0.0,
+                    help="magicsim_mm v4 data: probability of the card-swap augmentation per episode (mm_episodes)")
+    ap.add_argument("--tf_prob", type=float, default=0.0,
+                    help="--goal_dir: share of the NOT swapped episodes whose goal token is teacher-forced (swapped: always)")
+    ap.add_argument("--decision_weight", type=float, default=1.0,
+                    help="magicsim_mm: flow-loss weight of the decision updates (prep_go2real.py 'decision'), others 1")
     ap.add_argument("--init_frames", type=int, default=0, help="frames the --init_ckpt run had seen (logging offset)")
+    ap.add_argument(
+        "--resume", action="store_true",
+        help="continue <out>/<exp> exactly from its resume/ state (weights, EMA, optimizer, step, LR schedule) if "
+        "present. SIGUSR1 (sbatch --signal=B:USR1@600) saves resume/ plus a checkpoint at the current step and "
+        "exits, so a chain of time-limited jobs with the same arguments trains one run of --steps.",
+    )  # fmt: skip
     ap.add_argument(
         "--task_shares", default=None,
         help='e.g. "put_back_block=0.3": that task gets 30%% of the sampled frames, the rest split over the other '
@@ -176,13 +194,19 @@ def main():
     device = torch.device("cuda")
     out_dir = os.path.join(args.out, args.exp)
     os.makedirs(out_dir, exist_ok=True)
+    if args.resume and os.path.exists(f"{out_dir}/DONE"):
+        logging.info("%s already finished (DONE)", out_dir)
+        return
 
-    mb_cfg = mobilebench_config(args.arch)
+    if (args.goal or args.goal_dir) and not (args.arch == "v1.11" and args.dataset == "magicsim_mm"):
+        raise ValueError("--goal / --goal_dir need --arch v1.11 --dataset magicsim_mm (prep_go2real.py v3 / v4 data)")
+    mb_cfg = mobilebench_config(args.arch, goal=args.goal, goal_dir=args.goal_dir)
     data_dirs = args.data.split(",")
     nav = args.dataset == "magicsim_nav"
     mm = args.dataset == "magicsim_mm"
-    if (nav or mm) and (args.arch != "v1.11" or len(data_dirs) != 1):
-        raise ValueError(f"--dataset {args.dataset} needs --arch v1.11 and one data dir (its norm stats)")
+    if (nav or mm) and (args.arch != "v1.11" or (nav and len(data_dirs) != 1)):
+        raise ValueError(f"--dataset {args.dataset} needs --arch v1.11 (magicsim_nav: one data dir)")
+    # magicsim_mm with several dirs: the FIRST dir's norm stats, workspace library and base descriptor serve all of them
     if nav:
         tf, _ = nav_episodes.frame_transform(f"{data_dirs[0]}/assets")
     elif mm:
@@ -192,8 +216,8 @@ def main():
     if nav:
         lib = None
     elif mm:
-        lib = (mm_episodes.Library.load(f"{os.path.dirname(args.init_ckpt.rstrip('/'))}/library.npz") if args.init_ckpt
-               else mm_episodes.Library.build(np.load(f"{data_dirs[0]}/meta.npz")["state"]))  # fmt: skip
+        lib = (mm_episodes.Library.load(f"{os.path.dirname(args.init_ckpt.rstrip('/'))}/library.npz")
+               if args.init_ckpt and not args.library_from_data else mm_episodes.Library.build(np.load(f"{data_dirs[0]}/meta.npz")["state"]))  # fmt: skip
     elif args.init_ckpt:  # the workspace library must be the one the init weights were trained with
         lib = rme.Library.load(f"{os.path.dirname(args.init_ckpt.rstrip('/'))}/library.npz")
     else:
@@ -210,7 +234,15 @@ def main():
         parts = [nav_episodes.NavEpisodeSequences(d, tf, mb_cfg, stride=args.stride) for d in data_dirs]
         np.save(f"{out_dir}/nav_base_desc.npy", parts[0].desc)  # the eval server's e_b input
     elif mm:
-        parts = [mm_episodes.MMEpisodeSequences(d, tf, mb_cfg, lib, stride=args.stride) for d in data_dirs]
+        parts = [mm_episodes.MMEpisodeSequences(d, tf, mb_cfg, lib, stride=args.stride, decision_weight=args.decision_weight,
+                                                swap_prob=args.swap_prob, tf_prob=args.tf_prob) for d in data_dirs]  # fmt: skip
+        if mb_cfg.goal and not all("goal_point" in p.meta for p in parts):
+            raise ValueError("--goal: the data has no goal labels (re-run prep_go2real.py)")
+        if args.goal_dir and not all("ep_dir" in p.meta for p in parts):
+            raise ValueError("--goal_dir: the data has no ep_dir labels (re-run prep_go2real.py v4)")
+        logging.info("card swap: %s", ", ".join(f"{sum(map(bool, p.donors))}/{len(p)} episodes have donors" for p in parts))
+        for p in parts[1:]:
+            p.desc = parts[0].desc
         np.save(f"{out_dir}/mm_base_desc.npy", parts[0].desc)
     else:
         parts = [rme.EpisodeSequences(d, tf, mb_cfg, lib, stride=args.stride, trace_lags=4) for d in data_dirs]
@@ -298,7 +330,7 @@ def main():
         base_mask[: nav_episodes.BASE_DIMS] = True
     elif mm:
         action_mask[: mm_episodes.UPPER_DIMS] = True
-        base_mask[: mm_episodes.BASE_DIMS] = True
+        base_mask[: parts[0].base_dims] = True
     else:
         action_mask[:14] = True
 
@@ -309,6 +341,30 @@ def main():
         run = wandb.init(project=args.wandb_project, name=args.exp, config={**vars(args), **dataclasses.asdict(mb_cfg)})
 
     step, frames_seen, memory = 0, args.init_frames, None
+    resume_dir = f"{out_dir}/resume"
+    if args.resume and os.path.exists(f"{resume_dir}/state.pt"):
+        rs = torch.load(f"{resume_dir}/state.pt", map_location=device, weights_only=False)
+        model.load_state_dict(safetensors.torch.load_file(f"{resume_dir}/trainable_raw.safetensors", device=str(device)), strict=False)
+        optim.load_state_dict(rs["optim"])
+        if ema is not None:
+            for e, x in zip(ema, rs["ema"], strict=True):
+                e.copy_(x)
+        step, frames_seen = rs["step"], rs["frames_seen"]
+        logging.info("resumed %s at step %d (%d frames seen)", resume_dir, step, frames_seen)
+    # torch's default seed is fixed: a resumed job would replay the first job's episode order
+    torch.manual_seed(step * 1000003 + int(os.environ.get("SLURM_JOB_ID", 0)))
+    stop = {"now": False}
+    signal.signal(signal.SIGUSR1, lambda *_: stop.update(now=True))
+
+    def save_resume():
+        tmp = f"{resume_dir}.tmp"
+        os.makedirs(tmp, exist_ok=True)
+        safetensors.torch.save_file({k: p.detach().contiguous() for k, p in train_named}, f"{tmp}/trainable_raw.safetensors")
+        torch.save({"optim": optim.state_dict(), "ema": ema, "step": step, "frames_seen": frames_seen}, f"{tmp}/state.pt")
+        shutil.rmtree(resume_dir, ignore_errors=True)
+        os.rename(tmp, resume_dir)
+        logging.info("saved %s at step %d", resume_dir, step)
+
     t_last, wait_acc, frames_acc = time.time(), 0.0, 0
     total_steps = args.max_steps_debug or args.steps
     while step < total_steps:
@@ -364,7 +420,7 @@ def main():
                 run.log(logs, step=step)
             t_last, wait_acc, frames_acc = time.time(), 0.0, 0
 
-        if step % args.save_every == 0 or step == args.steps:
+        if step % args.save_every == 0 or step == args.steps or stop["now"]:
             ck = f"{out_dir}/{step}"
             os.makedirs(ck, exist_ok=True)
             # Only what training changes; frozen pretrained weights come from --weights.
@@ -376,6 +432,14 @@ def main():
             else:
                 safetensors.torch.save_file(raw, f"{ck}/trainable.safetensors")
             logging.info("saved %s (%d frames seen)", ck, frames_seen)
+            if args.resume and step < args.steps:
+                save_resume()
+            elif args.resume:  # finished: later jobs of the chain exit at once
+                open(f"{out_dir}/DONE", "w").write(f"{step}\n")
+                shutil.rmtree(resume_dir, ignore_errors=True)
+        if stop["now"]:
+            logging.info("SIGUSR1: stopping at step %d for the next job of the chain", step)
+            break
     if run is not None:
         run.finish()
 

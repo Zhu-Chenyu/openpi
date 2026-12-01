@@ -13,8 +13,20 @@ Design doc: docs/MobileBench_Method_v1_11_Kinematics_Memory_VLM_Complete.md. One
     Z_t      = [P^act_F M^F_t ; P^act_S M^S_t ; W_t ; e_q ; e_g ; e_b] (+ H_t, see below)   (sec. 5.1)
     v^U, v^B = DualActionHeads(Z_t, noisy actions, tau)
 
-Losses (sec. 6.2): L_act^U + L_act^B + lambda_A L_aff + lambda_S L_slow-text. No fast, trace,
-goal or mode loss. The slow-text loss reads ONLY the new M^S and is applied on slow-write updates.
+Losses (sec. 6.2): L_act^U + L_act^B + lambda_A L_aff + lambda_S L_slow-text. No fast, trace or mode loss.
+
+Goal head (cfg.goal, v3 for the real Go2Plus tasks, 2026-11-26): one query reads H_t AND the new fast / slow memory and
+predicts the task target (plate / cube) in the current body frame + whether it is ahead; that prediction (detached) is
+one more token of Z_t, so the action heads condition on WHERE to go instead of inferring it from the motion so far.
+Loss lambda_G (Huber point while valid + BCE validity). Per-update flow-loss weights (labels["fm_weight"])
+up-weight the decision updates. The slow-text loss reads ONLY the new M^S and is applied on slow-write updates.
+
+Goal direction (cfg.goal_dir, v4 card-swap fix, 2026-11-30): the goal query also predicts the unit direction from the OTHER
+candidate (plate / cube) to the target; v3's goal head ignored the card (held-out card-swap replay: no change). Training swaps
+the card frames for the other colour and negates the label (mm_episodes card swap), so only the card memory can predict it.
+The goal token is then [direction ; P(valid)] (no point); during training it is teacher-forced to the TRUE direction of the
+recorded actions on swapped episodes (their actions still go to the original target) and on a share of the others
+(step goal_tf / goal_tf_on), so the action heads learn to follow the token. Loss lambda_D * MSE(direction) where known.
 
 Implementation choice: the P^act_H H_t part of Z_t is realised by pi0.5's own path -- the action
 expert attends to the VLM's per-layer K/V at the observation positions (the memory / motion
@@ -73,6 +85,8 @@ class V111Config:
     workspace_feat_dim: int = 18
     phase_text_dim: int = 512  # frozen text-encoder width (CLIP ViT-B/32 text)
     phase_tau: float = 0.07
+    goal: bool = False  # goal head + goal token in Z_t (see module docstring)
+    goal_dir: bool = False  # v4: + direction other -> target; the goal token = [direction ; P(valid)] (needs goal)
 
     @property
     def exec_dim(self) -> int:  # name used by rmbench_episodes.step_inputs
@@ -98,6 +112,9 @@ class UpdateOut:
     cond_mask: Tensor  # [n, N_Z]
     aff_points: Tensor  # [n, 2, 3]  NAV / OBJ
     aff_logits: Tensor  # [n, 2]
+    goal_point: Tensor | None  # [n, 3] (cfg.goal)
+    goal_logit: Tensor | None  # [n]
+    goal_dir: Tensor | None  # [n, 2] (cfg.goal_dir)
     phase_z: Tensor  # [n, phase_text_dim] normalised slow readout
     kv: list  # per-layer prefix (K, V) [n, 1, L_p, hd]
     head_pad: Tensor  # [n, L_p] prefix keys the action heads read (observation positions only)
@@ -179,6 +196,18 @@ class MobileBenchV111(nn.Module):
         self.phase_query = nn.Parameter(torch.randn(1, 1, dm) * 0.02)
         self.phase_read = QueryDecoder(dm, cfg.num_heads, 1)
         self.phase_out = nn.Linear(dm, cfg.phase_text_dim)
+        # -- goal head (cfg.goal): reads H_t and the NEW memory, its detached output is one more Z_t token
+        if cfg.goal:
+            self.goal_query = nn.Parameter(torch.randn(1, 1, dz) * 0.02)
+            self.goal_mem = nn.Sequential(nn.LayerNorm(dm), nn.Linear(dm, dz))
+            self.goal_mem_type = nn.Parameter(torch.randn(1, 3, 1, dz) * 0.02)  # observation / fast / slow keys
+            self.goal_read = QueryDecoder(dz, cfg.num_heads, 2)
+            self.goal_point = mlp(dz, dz, 3)
+            self.goal_valid = mlp(dz, dz, 1)
+            self.goal_enc = mlp(3 if cfg.goal_dir else 4, dz, dz)
+            if cfg.goal_dir:
+                self.goal_dir_out = mlp(dz, dz, 2)
+            self.goal_type = nn.Parameter(torch.randn(1, 1, dz) * 0.02)
 
     def train(self, mode: bool = True):
         super().train(mode)
@@ -311,7 +340,7 @@ class MobileBenchV111(nn.Module):
         z = self.phase_read(self.phase_query.expand(n, -1, -1), new_s)[:, 0]
         phase_z = F.normalize(self.phase_out(z), dim=-1)
 
-        # Z_t = [P_F M^F ; P_S M^S ; W ; e_q ; e_g ; e_b] (+ H_t through the prefix K/V).
+        # Z_t = [P_F M^F ; P_S M^S ; W ; e_q ; e_g ; e_b (; goal)] (+ H_t through the prefix K/V).
         kin, ws_mask = self.kinematics(st)
         groups = [self.act_fast(new_f), self.act_slow(new_s), kin]
         sizes = [cfg.num_fast_slots, cfg.num_slow_slots, ws_mask.shape[1], 1, 1, 1]
@@ -319,8 +348,27 @@ class MobileBenchV111(nn.Module):
         cond = torch.cat(groups, dim=1) + self.cond_type(types)[None]
         on = lambda k: torch.ones(n, k, dtype=torch.bool, device=x.device)  # noqa: E731
         cond_mask = torch.cat([on(cfg.num_fast_slots + cfg.num_slow_slots), ws_mask, on(3)], dim=1)
+        goal_point = goal_logit = goal_dir = None
+        if cfg.goal:
+            gm = self.goal_mem
+            t_o, t_f, t_s = self.goal_mem_type.unbind(dim=1)
+            ctx = torch.cat([self.aff_in(h_full) + t_o, gm(new_f) + t_f, gm(new_s) + t_s], dim=1)
+            ctx_mask = torch.cat([obs_pad, on(cfg.num_fast_slots + cfg.num_slow_slots)], dim=1)
+            g = self.goal_read(self.goal_query.expand(n, -1, -1), ctx, ctx_mask)[:, 0]
+            goal_point, goal_logit = self.goal_point(g), self.goal_valid(g).squeeze(-1)
+            p_valid = torch.sigmoid(goal_logit.detach())[:, None]
+            if cfg.goal_dir:
+                goal_dir = self.goal_dir_out(g)
+                tok_in = torch.cat([goal_dir.detach(), p_valid], -1)
+                if "goal_tf" in st:  # training: teacher-forced [true direction ; true validity] where goal_tf_on
+                    tok_in = torch.where(st["goal_tf_on"][:, None], st["goal_tf"].to(tok_in.dtype), tok_in)
+            else:
+                tok_in = torch.cat([goal_point.detach(), p_valid], -1)
+            tok = self.goal_enc(tok_in)
+            cond = torch.cat([cond, (tok[:, None] + self.goal_type).to(cond.dtype)], dim=1)
+            cond_mask = torch.cat([cond_mask, on(1)], dim=1)
         head_pad = torch.cat([obs_pad, torch.zeros_like(ones)], dim=1)
-        return UpdateOut(mem, write, cond, cond_mask, aff_points, aff_logits, phase_z, kv, head_pad)
+        return UpdateOut(mem, write, cond, cond_mask, aff_points, aff_logits, goal_point, goal_logit, goal_dir, phase_z, kv, head_pad)
 
     # -- inference -------------------------------------------------------------------------------------
     @torch.no_grad()
@@ -368,14 +416,14 @@ class MobileBenchV111(nn.Module):
         inv = torch.argsort(torch.cat(order))  # back to the flat (b-major) frame order of batch["actions"]
         cat = lambda f: torch.cat([f(o) for o, _, _ in outs])[inv]  # noqa: E731
         kv = [(cat(lambda o, i=i: o.kv[i][0]), cat(lambda o, i=i: o.kv[i][1])) for i in range(len(outs[0][0].kv))]
-        fm_u, fm_b = self.flow_loss(
-            kv, cat(lambda o: o.head_pad), cat(lambda o: o.cond), cat(lambda o: o.cond_mask),
-            batch["actions"], batch["action_mask"], batch.get("base_actions"), batch.get("base_mask"),
-        )  # fmt: skip
-
         s_all = torch.cat([s for _, s, _ in outs])[inv]
         k_all = torch.cat([k for _, _, k in outs])[inv]
         pick = lambda name: lab[name][s_all, k_all]  # noqa: E731
+        fm_w = pick("fm_weight").float() if "fm_weight" in lab else None
+        fm_u, fm_b = self.flow_loss(
+            kv, cat(lambda o: o.head_pad), cat(lambda o: o.cond), cat(lambda o: o.cond_mask),
+            batch["actions"], batch["action_mask"], batch.get("base_actions"), batch.get("base_mask"), weights=fm_w,
+        )  # fmt: skip
         pts, logits = cat(lambda o: o.aff_points), cat(lambda o: o.aff_logits)
         aff = L.point_loss(pts, pick("aff_point"), pick("aff_use_valid"), pick("aff_present"))
         valid = L.validity_loss(logits, pick("aff_use_valid"), pick("aff_present"))
@@ -391,6 +439,39 @@ class MobileBenchV111(nn.Module):
             + weights.aff * (aff + weights.aff_valid * valid)
             + weights.slow_text * slow_text
         )
+        goal_logs = {}
+        if self.cfg.goal:
+            gp, gl = cat(lambda o: o.goal_point), cat(lambda o: o.goal_logit)
+            g_valid, g_pres = pick("goal_valid"), torch.ones_like(pick("goal_valid"))
+            g_ptm = pick("goal_pt_mask") if "goal_pt_mask" in lab else g_valid  # card-swapped episodes: no point label
+            g_pt = L.point_loss(gp[:, None], pick("goal_point")[:, None], g_ptm[:, None], g_pres[:, None])
+            g_bce = L.validity_loss(gl, g_valid, g_pres)
+            total = total + weights.goal * (g_pt + weights.goal_valid * g_bce)
+            dir_logs = {}
+            if self.cfg.goal_dir:
+                gd, d_known, d_lab = cat(lambda o: o.goal_dir), pick("goal_dir_known"), pick("goal_dir")
+                g_dir = L.masked_mean(((gd.float() - d_lab) ** 2).sum(-1), d_known)
+                total = total + weights.goal_dir * g_dir
+                with torch.no_grad():
+                    ok = (gd.float() * d_lab).sum(-1) > 0
+                    sw = pick("swapped")
+                    acc = lambda m: ((ok & m).sum() / m.sum().clamp_min(1)).item()  # noqa: E731
+                    dir_logs = {"goal_dir": g_dir.item(), "goal_dir_acc": acc(d_known),
+                                "goal_dir_acc_orig": acc(d_known & ~sw), "goal_dir_acc_swap": acc(d_known & sw),
+                                "swap_frac": (sw & d_known).sum().item() / max(1, d_known.sum().item())}  # fmt: skip
+            with torch.no_grad():
+                err = (gp - pick("goal_point"))[:, :2].norm(dim=-1)
+                dec = g_valid & (fm_w > 1) if fm_w is not None else g_valid
+                goal_logs = {
+                    "goal": g_pt.item(), "goal_valid": g_bce.item(),
+                    "goal_err_m": ((err * g_valid).sum() / g_valid.sum().clamp_min(1)).item(),
+                    "goal_err_decision_m": ((err * dec).sum() / dec.sum().clamp_min(1)).item(),
+                    # same side as the label (sign of the lateral offset) on valid updates, |y| > 10 cm
+                    "goal_side_acc": (((gp[:, 1] > 0) == (pick("goal_point")[:, 1] > 0)) & g_valid
+                                      & (pick("goal_point")[:, 1].abs() > 0.1)).sum().item()
+                    / max(1, (g_valid & (pick("goal_point")[:, 1].abs() > 0.1)).sum().item()),
+                    **dir_logs,
+                }  # fmt: skip
         with torch.no_grad():
             m = pick("aff_present")[:, OBJ] & pick("aff_use_valid")[:, OBJ]
             aff_err = ((pts[:, OBJ] - pick("aff_point")[:, OBJ]).norm(dim=-1) * m).sum() / m.sum().clamp_min(1)
@@ -411,6 +492,7 @@ class MobileBenchV111(nn.Module):
             "slow_text_acc": ph_acc.item(),
             f"slow_{g_name}_acc": g_acc.item(),
             "updates_per_slot": active.sum().item() / b,
+            **goal_logs,
         }
         return total, logs, mem.detach()
 
@@ -422,6 +504,9 @@ class LossWeightsV111:
     aff: float = 1.0  # lambda_A
     aff_valid: float = 0.1  # validity BCE inside L_aff
     slow_text: float = 0.05  # lambda_S
+    goal: float = 1.0  # lambda_G (cfg.goal)
+    goal_valid: float = 0.1
+    goal_dir: float = 1.0  # lambda_D (cfg.goal_dir)
 
 
 __all__ = ["COND_SOURCES", "LossWeightsV111", "MemoryV111", "MobileBenchV111", "V111Config"]

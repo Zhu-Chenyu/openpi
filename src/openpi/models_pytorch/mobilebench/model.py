@@ -193,8 +193,9 @@ class MobileBenchPi05(nn.Module):
         t = torch.distributions.Beta(torch.tensor(1.5, device=device), torch.tensor(1.0, device=device)).sample((n,))
         return t * 0.999 + 0.001
 
-    def flow_loss(self, kv, pad, cond, cond_mask, actions, action_mask, base_actions=None, base_mask=None):
-        """Masked FM loss of both heads; same tau, independent noise (sec. 9.2)."""
+    def flow_loss(self, kv, pad, cond, cond_mask, actions, action_mask, base_actions=None, base_mask=None, weights=None):
+        """Masked FM loss of both heads; same tau, independent noise (sec. 9.2). weights [n]: per-sample loss weights, used
+        as given (not renormalised per batch: a TBPTT window without a weighted update must not be scaled up)."""
         n = actions.shape[0]
         time = self.sample_time(n, actions.device)
         tt = time[:, None, None]
@@ -206,11 +207,14 @@ class MobileBenchPi05(nn.Module):
             x_b = tt * noise_b + (1 - tt) * base_actions
             base_present = base_mask.any(dim=-1)
         v_u, v_b = self.heads(kv, pad, cond, cond_mask, x_u, x_b, time, base_present)
-        err_u = (v_u - (noise_u - actions)).pow(2)
+        w = 1.0 if weights is None else weights[:, None, None]
+        err_u = (v_u - (noise_u - actions)).pow(2) * w
         fm_u = L.masked_mean(err_u, action_mask[:, None, :].expand_as(err_u))
         fm_b = torch.zeros((), device=actions.device)
         if v_b is not None:
             err_b = (v_b - (noise_b - base_actions)).pow(2)
+            if weights is not None:
+                err_b = err_b * weights[:, None, None]
             fm_b = L.masked_mean(err_b, base_mask[:, None, :].expand_as(err_b))
         return fm_u, fm_b
 
