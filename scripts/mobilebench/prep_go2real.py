@@ -2,7 +2,8 @@
 
     python scripts/mobilebench/prep_go2real.py <out dir> <raw root> --task card_cube|cup_plate [--procs 8]
 
-<raw root> holds go2plus_data's episode folders (G_final_layout_3cam/..., I_nov20_new/..., J_nov20_cup_plate/...),
+<raw root> = go2plus_data: the session folders (G_final_layout_3cam/..., I_nov20_new/..., J_nov20_cup_plate/...), directly
+in it (old layout) or in demos/<task>/ (layout since 2026-12-04; episode ids stay "<session>/<episode>"),
 episodes.csv, _analysis/nov20/{cup_quality.csv, jpeg_scan_*.json}. Output = the prep_magicsim_mm.py layout
 (mm_episodes reads it), with a 5-dim base command:
 
@@ -138,6 +139,20 @@ def holdout(eps: list, cc: dict, task: str, per_group: int, side: dict) -> list:
     return sorted(out)
 
 
+def ep_path(root: str, rel: str) -> str:
+    """<root>/<session>/<ep> (old flat layout) or <root>/demos/<task>/<session>/<ep> (2026-12-04 layout)."""
+    p = f"{root}/{rel}"
+    if os.path.isdir(p):
+        return p
+    hits = glob.glob(f"{root}/demos/*/{rel}")
+    return hits[0] if hits else p
+
+
+def session_eps(root: str, session: str, pattern: str) -> list:
+    """ids "<session>/<episode>" of the episode folders matching pattern, in either layout."""
+    return [f"{session}/{os.path.basename(f)}" for f in glob.glob(f"{root}/{session}/{pattern}") + glob.glob(f"{root}/demos/*/{session}/{pattern}")]
+
+
 def card_colours(root: str) -> dict:
     out = {}
     for r in csv.DictReader(open(f"{root}/episodes.csv")):
@@ -147,11 +162,11 @@ def card_colours(root: str) -> dict:
         if r["usable"] == "yes":
             out[f"J_nov20_cup_plate/{r['folder']}"] = r["card"]
     for e in range(104, 114):  # checked by eye 2026-11-20: ep104-108 red, ep109-113 yellow
-        for f in glob.glob(f"{root}/I_nov20_new/*_ep{e:03d}"):
-            out[os.path.relpath(f, root)] = "red" if e < 109 else "yellow"
+        for f in session_eps(root, "I_nov20_new", f"*_ep{e:03d}"):
+            out[f] = "red" if e < 109 else "yellow"
     for e in range(168, 178):  # checked by eye 2026-11-25: ep168-173 blue, ep174-177 red (all to the right plate)
-        for f in glob.glob(f"{root}/K_nov25_new/*_ep{e:03d}"):
-            out[os.path.relpath(f, root)] = "blue" if e < 174 else "red"
+        for f in session_eps(root, "K_nov25_new", f"*_ep{e:03d}"):
+            out[f] = "blue" if e < 174 else "red"
     return out
 
 
@@ -169,9 +184,139 @@ def nearest(t_src: np.ndarray, t: np.ndarray) -> np.ndarray:
     return np.where(np.abs(t_src[i - 1] - t) <= np.abs(t_src[i] - t), i - 1, i)
 
 
-def label(job):
-    root, rel, colour, task = job
-    d = f"{root}/{rel}"
+# ---- MagicSim RT01 / RT04 episodes (2026-12-09, sim + real co-training) ----------------------------------------------------
+# The sim robot is the same Go2Plus + Piper (go2plus_edu_cams_real.usd, real-look cameras at the real resolutions).  Every column
+# is built with the REAL definition so both sources share one state / action space:
+#   tcp, rot          the real arm server's FK (quest_arm.kinematics: legacy Piper zero, gripper point 0.14 m past link6, go2_base
+#                     frame) applied to the sim's piper_joint1-6 -- checked 2026-12-09: sim eef pose == base pose o FK link6 to 1e-4 m
+#   tcp_cmd, rot_cmd  the same FK of the commanded arm joints (applied arm action), as real tcp_cmd = FK(q_cmd)
+#   pos, yaw          true yaw; x, y = the commanded (vx, vy) integrated in it at 50 Hz (the real data has no odometry either)
+#   grip / grip_cmd   finger joint (m, = real stroke / 2) / 1 - commanded finger opening (1 = closed)
+#   base_cmd          [vx, vy, yaw rate, height, pitch = 0] (the sim walking command has no pitch)
+#   arm start         the shoulder (J2) command leaving the folded pose (the real data: clutch / preset)
+#   card direction    the target cube minus the other cube in the body frame at the same time as cube_offset (sim truth)
+#   images            LeRobot videos (25 Hz): head fisheye 1920x1080 -> front, body 640x480 -> head, wrist 640x480 -> wrist
+SIM_PREFIX = "sim/"
+SIM_MODULE = {"card_cube": "TestRealGo2CardCube", "cup_plate": "TestRealGo2CupPlate"}
+SIM_VIDEO = {"front": "observation.images.head", "head": "observation.images.body", "wrist": "observation.images.wrist"}
+SIM_ARM_J = [4, 9, 14, 15, 16, 17]  # piper_joint1-6 in robot__Go2Plus__joint_pos (Isaac order); 18 = finger
+SIM_FINGER_OPEN = 0.035
+SIM_DIR_MIN_M = 0.05  # my choice: cubes closer than this in the body frame -> direction unknown (the real 30 px rule ~ 5-8 cm)
+_PIPER_MOUNT = ((0.072, 0.0, 0.1121), (0.0, 0.0, 0.0))  # = go2plus_arm/arm_ik.py MOUNT / CHAIN / GRIPPER_POINT
+_PIPER_CHAIN = (((0.0, 0.0, 0.123), (0.0, 0.0, 0.0)), ((0.0, 0.0, 0.0), (1.5708, -0.10095, -3.1416)),
+                ((0.28503, 0.0, 0.0), (0.0, 0.0, -1.759)), ((-0.021984, -0.25075, 0.0), (1.5708, 0.0, 0.0)),
+                ((0.0, 0.0, 0.0), (-1.5708, 0.0, 0.0)), ((8.8259e-5, -0.091, 0.0), (1.5708, 0.0, 0.0)))  # fmt: skip
+_PIPER_GRIPPER_POINT = 0.14
+
+
+def _tf(xyz, rpy) -> np.ndarray:
+    r, p, y = rpy
+    cr, sr, cp, sp, cy, sy = np.cos(r), np.sin(r), np.cos(p), np.sin(p), np.cos(y), np.sin(y)
+    m = np.eye(4)
+    m[:3, :3] = [[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                 [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                 [-sp, cp * sr, cp * cr]]  # fmt: skip
+    m[:3, 3] = xyz
+    return m
+
+
+def piper_fk(q: np.ndarray):
+    """quest_arm.kinematics, batched: q [n, 6] -> gripper point [n, 3], rotation (piper_link6) [n, 3, 3] in go2_base."""
+    n = len(q)
+    frame = np.tile(_tf(*_PIPER_MOUNT), (n, 1, 1))
+    for j, fixed in enumerate(_PIPER_CHAIN):
+        c, s = np.cos(q[:, j]), np.sin(q[:, j])
+        spin = np.tile(np.eye(4), (n, 1, 1))
+        spin[:, 0, 0], spin[:, 0, 1], spin[:, 1, 0], spin[:, 1, 1] = c, -s, s, c
+        frame = frame @ _tf(*fixed) @ spin
+    rot = frame[:, :3, :3]
+    return frame[:, :3, 3] + _PIPER_GRIPPER_POINT * rot[:, :, 2], rot
+
+
+def sim_dir(root: str, rel: str) -> str:
+    """'sim/<module>/seed_N' -> the episode's recorder folder (<root>/<module>/seed_N/rec/record/<task>/000)."""
+    hits = glob.glob(f"{root}/{rel[len(SIM_PREFIX):]}/rec/record/*/000")
+    return hits[0] if hits else ""
+
+
+def _quat_yaw(q: np.ndarray) -> np.ndarray:  # wxyz
+    w, x, y, z = q.T
+    return np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+
+
+def sim_card_colour(d: str, task: str):
+    """The indicator card's colour from its patch colour in the scene snapshot (None if not one of the task's colours)."""
+    snap = json.load(open(f"{d}/sim_info/0/scene_snapshot.json"))["snapshot"]["scene"]["objects"]
+    for o in snap:
+        if "card_patch" in o:
+            r, g, b = o["card_patch"][0]["dr"]["visual"]["value"]
+            c = "blue" if b > r else ("yellow" if g > 0.3 else "red")
+            return c if c in TASKS[task]["colours"] else None
+    return None
+
+
+def sim_episodes(root: str, task: str) -> dict:
+    """{'sim/<module>/seed_N': card colour} for the successful, completely written sim episodes."""
+    out = {}
+    for s in sorted(glob.glob(f"{root}/{SIM_MODULE[task]}/seed_*")):
+        rel = SIM_PREFIX + os.path.relpath(s, root)
+        d = sim_dir(root, rel)
+        try:
+            ok = json.load(open(f"{s}/report.json")).get("success") is True
+        except Exception:
+            ok = os.path.exists(f"{s}/SYNCED")  # the laptop copy keeps report.json; SYNCED-only copies were successes
+        if ok and d and os.path.exists(f"{d}/completed/0.json") and os.path.exists(f"{d}/sim_info/0/sim_states.npz"):
+            c = sim_card_colour(d, task)
+            if c:
+                out[rel] = c
+    return out
+
+
+def load_sim(root: str, rel: str, task: str) -> dict:
+    d = sim_dir(root, rel)
+    s, a = np.load(f"{d}/sim_info/0/sim_states.npz"), np.load(f"{d}/sim_info/0/actions.npz")
+    n = json.loads(open(f"{d}/lerobot_v21/meta/episodes.jsonl").readline())["length"]
+    try:  # LeRobot frame -> sim_info row through sim_step_idx; else the recorder's 2:1 decimation (checked: N = 2 L (+1))
+        import pyarrow.parquet as pq
+
+        steps = pq.read_table(glob.glob(f"{d}/lerobot_v21/data/chunk-000/*.parquet")[0], columns=["sim_step_idx"]).column(0).to_numpy()
+        js = np.clip(np.searchsorted(s["sim_step_idx"], steps.ravel()), 0, len(s["sim_step_idx"]) - 1)
+    except ImportError:
+        js = np.minimum(2 * np.arange(n), len(s["sim_step_idx"]) - 1)
+    N = len(s["sim_step_idx"])
+    ja = np.minimum(np.arange(N), len(a["raw__Go2Plus__base_action"]) - 1)  # action row k drives state k -> k + 1
+    cmd50 = a["raw__Go2Plus__base_action"][ja].astype(np.float64)  # vx, vy, yaw rate, height
+    yaw50 = np.unwrap(_quat_yaw(s["robot__Go2Plus__base_quat"].astype(np.float64)))
+    c, sn = np.cos(yaw50), np.sin(yaw50)
+    dt = 1.0 / 50
+    xy50 = np.cumsum(np.stack([c * cmd50[:, 0] - sn * cmd50[:, 1], sn * cmd50[:, 0] + c * cmd50[:, 1]], 1) * dt, 0)
+    xy50 -= xy50[js[0]]
+    jp = s["robot__Go2Plus__joint_pos"].astype(np.float64)
+    q, q_cmd = jp[js][:, SIM_ARM_J], a["applied__Go2Plus__arm_action"][ja[js]].astype(np.float64)
+    tcp, rot = piper_fk(q)
+    tcp_cmd, rot_cmd = piper_fk(q_cmd)
+    yaw = yaw50[js]
+    pos = np.concatenate([xy50[js], s["robot__Go2Plus__base_pos"][js, 2:3]], 1)
+    open_frac = np.clip(a["applied__Go2Plus__eef_action"][ja[js], 0] / SIM_FINGER_OPEN, 0, 1)
+    yaw_rate = np.gradient(yaw50, dt)[js]
+    base_cmd = np.concatenate([cmd50[js], np.zeros((len(js), 1))], 1).astype(np.float32)
+    q_fold = a["applied__Go2Plus__arm_action"][0].astype(np.float64)
+    arm_on = np.abs(q_cmd[:, 1] - q_fold[1]) > 0.3
+
+    def cube_dir(colour, other, t_grasp):
+        k = js[max(0, t_grasp - 4 * FPS)]
+        p, o = s[f"obj__object_pose.cube_{colour}"][k, :2], s[f"obj__object_pose.cube_{other}"][k, :2]
+        v = L.yaw_mat(np.array([yaw50[k]]))[0][:2, :2].T @ (p - o)
+        return v, bool(np.hypot(*v) >= SIM_DIR_MIN_M)
+
+    return dict(n=n, pos=pos, yaw=yaw, tcp=tcp, tcp_cmd=tcp_cmd, rot=rot, rot_cmd=rot_cmd, open_frac=open_frac,
+                grip=jp[js, SIM_ARM_J[-1] + 1].astype(np.float32), base_cmd=base_cmd, q=q,
+                vel=np.stack([cmd50[js, 0], cmd50[js, 1], yaw_rate], 1), arm_on=arm_on, cube_dir=cube_dir,
+                img_idx=lambda keep: {k: keep for k in CAMS})  # fmt: skip
+
+
+def load_real(root: str, rel: str, task: str) -> dict:
+    d = ep_path(root, rel)
     b, a, fr = np.load(f"{d}/base.npz"), np.load(f"{d}/arm.npz"), np.load(f"{d}/frames.npz")
     t0, t1 = max(b["t_rx"][0], a["t_rx"][0]), min(b["t_rx"][-1], a["t_rx"][-1])
     tg = np.arange(t0, t1, 1.0 / FPS)
@@ -186,24 +331,36 @@ def label(job):
     xy50 = np.cumsum(np.stack([c * vx - s * vy, s * vx + c * vy], 1) * dt50[:, None], 0)
     yaw = yaw50[ib]
     pos = np.concatenate([xy50[ib], b["height_est"][ib, None]], 1)
-    rz = L.yaw_mat(yaw)
 
-    tcp, tcp_cmd = a["tcp"][ia], a["tcp_cmd"][ia]
-    rot, rot_cmd = a["tcp_rot"][ia].reshape(-1, 3, 3), a["tcp_rot_cmd"][ia].reshape(-1, 3, 3)
+    def cube_dir(colour, other, t_grasp):
+        off = cube_offset(d, fr, colour, other, float(tg[t_grasp]))
+        v = np.zeros(2) if off is None else np.array([-off[1], -off[0]])  # image down = nearer (-x), image right = -y
+        return v, bool(np.hypot(*v) >= DIR_MIN_PX)
+
+    return dict(n=n, pos=pos, yaw=yaw, tcp=a["tcp"][ia], tcp_cmd=a["tcp_cmd"][ia], rot=a["tcp_rot"][ia].reshape(-1, 3, 3),
+                rot_cmd=a["tcp_rot_cmd"][ia].reshape(-1, 3, 3), open_frac=a["gripper_cmd"][ia],
+                grip=(np.abs(a["gripper_stroke"][ia]) / 2).astype(np.float32), base_cmd=b["command"][ib][:, [0, 1, 2, 3, 5]].astype(np.float32),
+                q=a["q"][ia], vel=np.stack([b["command"][ib, 0], b["command"][ib, 1], b["gyro"][ib, 2]], 1),  # no measured planar velocity
+                arm_on=(a["clutch"][ia] > 0) | (a["moving_preset"][ia] > 0), cube_dir=cube_dir,
+                img_idx=lambda keep: {k: nearest(fr[f"{cam}_color_t"], tg[keep]) for k, cam in CAMS.items()})  # fmt: skip
+
+
+def label(job):
+    root, rel, colour, task = job
+    R = (load_sim if rel.startswith(SIM_PREFIX) else load_real)(root, rel, task)
+    n, pos, yaw, tcp, tcp_cmd, rot, rot_cmd = (R[k] for k in ("n", "pos", "yaw", "tcp", "tcp_cmd", "rot", "rot_cmd"))
+    open_frac, grip, base_cmd, vel = R["open_frac"], R["grip"], R["base_cmd"], R["vel"]
+    rz = L.yaw_mat(yaw)
     eef_pos = pos + np.einsum("nij,nj->ni", rz, tcp)
     eef_cmd_pos = pos + np.einsum("nij,nj->ni", rz, tcp_cmd)
     eef_cmd_rot = rz @ rot_cmd
-    open_frac = a["gripper_cmd"][ia]
     grip_cmd = (1.0 - open_frac).astype(np.float32)
-    grip = (np.abs(a["gripper_stroke"][ia]) / 2).astype(np.float32)
-    base_cmd = b["command"][ib][:, [0, 1, 2, 3, 5]].astype(np.float32)
-    vel = np.stack([b["command"][ib, 0], b["command"][ib, 1], b["gyro"][ib, 2]], 1)  # no measured planar velocity
-    state = np.concatenate([tcp, L.rot6d(rot), grip[:, None], a["q"][ia], vel, pos[:, 2:3]], 1).astype(np.float32)
+    state = np.concatenate([tcp, L.rot6d(rot), grip[:, None], R["q"], vel, pos[:, 2:3]], 1).astype(np.float32)
 
     # events: arm start, grasp = last close (before the release for the cup), release = last opening after it
     walking = np.abs(base_cmd[:, :3]).max(1) > 0.02
     # arm start = the first clutch / preset (READY unfold) after 2 s of walking (ep167 pressed HOME at 0.9 s, folded)
-    act = ((a["clutch"][ia] > 0) | (a["moving_preset"][ia] > 0)) & (np.cumsum(walking) >= 2 * FPS)
+    act = R["arm_on"] & (np.cumsum(walking) >= 2 * FPS)
     closed = open_frac < 0.05  # ep127 released with a small opening (0.06-0.3)
     t_arm = int(np.argmax(act)) if act.any() else n
     closes = np.flatnonzero(np.diff(closed.astype(int)) == 1) + 1
@@ -262,15 +419,15 @@ def label(job):
         ep_dir, dir_known = np.array([0.0, 1.0 if side == "left" else -1.0]), True
         layout = f"{colour if side == 'left' else other}-L"
     else:
-        off = cube_offset(d, fr, colour, other, float(tg[t_grasp]))
-        v = np.zeros(2) if off is None else np.array([-off[1], -off[0]])  # image down = nearer (-x), image right = -y
-        dir_known = bool(np.hypot(*v) >= DIR_MIN_PX)
+        v, dir_known = R["cube_dir"](colour, other, t_grasp)
         ep_dir = v / np.hypot(*v) if dir_known else np.zeros(2)
         layout = rel.split("/")[0]
+    if rel.startswith(SIM_PREFIX):  # card-swap donors stay within the source: a sim episode never gets real card frames
+        layout = f"sim:{layout}"
     card_until = min(n, t_walk + int(CARD_WINDOW_S * FPS))
 
     keep = np.arange(0, n, IMG_EVERY)
-    img_idx = {k: nearest(fr[f"{cam}_color_t"], tg[keep]) for k, cam in CAMS.items()}
+    img_idx = R["img_idx"](keep)
     cols = {"state": state, "base_cmd": base_cmd, "eef_cmd_pos": eef_cmd_pos.astype(np.float32),
             "eef_cmd_rot6d": L.rot6d(eef_cmd_rot).astype(np.float32), "grip_cmd": grip_cmd, "pos": pos.astype(np.float32),
             "yaw": yaw.astype(np.float32), "aff_point": pts, "aff_use_valid": valid, "goal_point": goal,
@@ -290,14 +447,39 @@ def label(job):
 def fill(args):
     out, root, rel, n_rows, row0, img_idx, bad = args
     torch.set_num_threads(1)
+    if rel.startswith(SIM_PREFIX):
+        root = root[1]
+        d = sim_dir(root, rel)
+        for k, vid in SIM_VIDEO.items():
+            import av  # the sim videos are AV1: OpenCV's ffmpeg has no software AV1 decoder, PyAV ships libdav1d
+
+            want, x, last = set(int(j) for j in img_idx[k]), {}, None
+            with av.open(f"{d}/lerobot_v21/videos/chunk-000/{vid}/episode_000000.mp4") as c:
+                for i, fr in enumerate(c.decode(c.streams.video[0])):
+                    if i > max(want):
+                        break
+                    if i in want:  # resized right away: ~200 full-HD frames per episode would not fit the workers' memory
+                        rgb = fr.to_ndarray(format="rgb24")
+                        last = image_tools.resize_with_pad_torch(torch.from_numpy(rgb[None]), 224, 224).numpy().astype(np.uint8).reshape(224, 224, 3)
+                        x[i] = last
+            frames = [x.get(int(j), last) for j in img_idx[k]]  # a missing tail frame -> the last decoded one
+            if any(f is None for f in frames):
+                raise RuntimeError(f"{rel}: no frames decoded from {vid}")
+            xs = np.stack(frames)
+            img = np.load(f"{out}/images_{k}.npy", mmap_mode="r+")
+            img[row0 : row0 + n_rows] = xs
+            img.flush()
+            del img
+        return rel
+    root = root[0]
     for k, cam in CAMS.items():
-        files = sorted(os.listdir(f"{root}/{rel}/{cam}_color"))
+        files = sorted(os.listdir(f"{ep_path(root, rel)}/{cam}_color"))
         skip = bad.get((os.path.basename(rel), cam), set())
         good = [i for i, f in enumerate(files) if f not in skip]
         x = []
         for i in img_idx[k]:
             j = good[max(0, np.searchsorted(good, i, side="right") - 1)]  # this frame or the previous good one
-            x.append(cv2.cvtColor(cv2.imread(f"{root}/{rel}/{cam}_color/{files[j]}"), cv2.COLOR_BGR2RGB))
+            x.append(cv2.cvtColor(cv2.imread(f"{ep_path(root, rel)}/{cam}_color/{files[j]}"), cv2.COLOR_BGR2RGB))
         x = image_tools.resize_with_pad_torch(torch.from_numpy(np.stack(x)), 224, 224).numpy().astype(np.uint8)
         img = np.load(f"{out}/images_{k}.npy", mmap_mode="r+")
         img[row0 : row0 + n_rows] = x
@@ -313,12 +495,21 @@ def main():
     ap.add_argument("--task", choices=tuple(TASKS), required=True)
     ap.add_argument("--procs", type=int, default=8)
     ap.add_argument("--holdout_per_group", type=int, default=0, help="episodes left out per (colour, layout) group -> holdout.json")
+    ap.add_argument("--sim_root", default="", help="MagicSim RT01/RT04 collection root (<root>/TestRealGo2*/seed_N); ep_task <task>_sim")
+    ap.add_argument("--max_sim", type=int, default=0, help="use at most this many sim episodes (0 = all; smoke tests)")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     cc = card_colours(args.root)
-    eps = sorted(r for r in cc if r.split("/")[0] in TASKS[args.task]["dirs"] and os.path.isdir(f"{args.root}/{r}"))
+    eps = sorted(r for r in cc if r.split("/")[0] in TASKS[args.task]["dirs"] and os.path.isdir(ep_path(args.root, r)))
     jobs = [(args.root, r, cc[r], args.task) for r in eps]
-    print(f"{len(jobs)} {args.task} episodes", flush=True)
+    print(f"{len(jobs)} {args.task} real episodes", flush=True)
+    if args.sim_root:
+        sim = sim_episodes(args.sim_root, args.task)
+        sim = dict(sorted(sim.items())[: args.max_sim or None])
+        cc.update(sim)
+        jobs += [(args.sim_root, r, c, args.task) for r, c in sim.items()]
+        print(f"{len(sim)} {args.task} sim episodes ({sum(c == TASKS[args.task]['colours'][0] for c in sim.values())} "
+              f"{TASKS[args.task]['colours'][0]})", flush=True)  # fmt: skip
     with mp.Pool(args.procs) as pool:
         res = pool.map(label, jobs)
     kept = []
@@ -331,7 +522,8 @@ def main():
                   f"goal_from={r['goal_from']} side={r['side']} dir={np.round(r['dir'], 2)} known={r['dir_known']} "
                   f"card_until={r['card_until']} layout={r['layout']}", flush=True)  # fmt: skip
     side = {job[1]: r["side"] for job, r in kept}
-    held = holdout(sorted(side), cc, args.task, args.holdout_per_group, side) if args.holdout_per_group else []
+    real_side = {k: v for k, v in side.items() if not k.startswith(SIM_PREFIX)}  # held-out episodes: real only
+    held = holdout(sorted(real_side), cc, args.task, args.holdout_per_group, real_side) if args.holdout_per_group else []
     json.dump({"holdout": held, "card": {r: cc[r] for r in held}, "side": {r: side[r] for r in held}},
               open(f"{args.out}/holdout.json", "w"), indent=1)  # fmt: skip
     kept = [(job, r) for job, r in kept if job[1] not in held]
@@ -345,7 +537,7 @@ def main():
         np.lib.format.open_memmap(f"{args.out}/images_{k}.npy", "w+", np.uint8, (int(sum(n_keep)), 224, 224, 3)).flush()
     bad = bad_jpegs(args.root)
     with mp.Pool(args.procs) as pool:
-        work = [(args.out, args.root, job[1], n_keep[j], int(row0[j]), r["img_idx"], bad) for j, (job, r) in enumerate(kept)]
+        work = [(args.out, (args.root, args.sim_root), job[1], n_keep[j], int(row0[j]), r["img_idx"], bad) for j, (job, r) in enumerate(kept)]
         for i, _ in enumerate(pool.imap_unordered(fill, work)):
             if i % 10 == 0:
                 print(f"images: {i + 1}/{len(kept)}", flush=True)
@@ -363,7 +555,7 @@ def main():
     prompt = TASKS[args.task]["prompt"]
     np.savez(f"{args.out}/meta.npz", **meta, ep_index=np.arange(len(kept)), ep_start=np.concatenate([[0], np.cumsum(lens)[:-1]]),
              ep_len=lens, fps=FPS, img_every=IMG_EVERY, prompt=prompt, prompts=np.array([prompt]),
-             ep_prompt=np.zeros(len(kept), int), ep_task=np.array([args.task] * len(kept)),
+             ep_prompt=np.zeros(len(kept), int), ep_task=np.array([f"{args.task}_sim" if job[1].startswith(SIM_PREFIX) else args.task for job, _ in kept]),
              ep_card=np.array([job[2] for job, _ in kept]), source=np.array([job[1] for job, _ in kept]),
              ep_dir=np.stack([r["dir"] for _, r in kept]), ep_dir_known=np.array([r["dir_known"] for _, r in kept]),
              ep_card_until=np.array([r["card_until"] for _, r in kept]), ep_layout=np.array([r["layout"] for _, r in kept]))  # fmt: skip

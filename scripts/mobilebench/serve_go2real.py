@@ -21,6 +21,11 @@ Reply:
   gripper [H]         open fraction 0..1 (the recorder's gripper_cmd; 0 = closed)
   base [H, 5]         walking command (vx, vy, yaw rate, height, pitch)
   slow_readout, aff   nearest slow-memory sentence, NAV / OBJ points (body frame), for logging
+  side                v5 (--mirror runs): 0 until the side is latched, then +1 target left / -1 target right of the other
+                      candidate.  The side is latched from the mean goal direction of the first latch_n updates the goal head
+                      calls valid; from the next update on a -1 episode is run mirrored (inputs reflected y -> -y, outputs
+                      reflected back), so the action heads always see the target on the left, as in training.
+                      Request key force_side (+1 / -1, optional) overrides the latched side (probe only).
 """
 
 import argparse
@@ -83,7 +88,10 @@ class Go2RealPolicy(base_policy.BasePolicy):
         self.base_mask = torch.zeros(1, self.model.action_dim, dtype=torch.bool, device=self.dev)
         self.base_mask[:, :n_base] = True
         self.num_steps, self.dt = num_steps, targs["stride"] / 25.0
+        self.mirror, self.latch_n = bool(targs.get("mirror", False)), int(targs.get("latch_n", 3))
+        self.lib_m = self.lib.mirrored() if self.mirror else None
         self.memory, self.prev, self.updates = None, None, 0
+        self.side, self.side_dir, self.valid_dirs = None, None, []
 
     @staticmethod
     def _image(x) -> np.ndarray:
@@ -102,9 +110,17 @@ class Go2RealPolicy(base_policy.BasePolicy):
         t_start = time.monotonic()
         if obs.get("reset") or self.memory is None:
             self.memory, self.prev, self.updates = self.model.init_memory(1, self.dev), None, 0
+            self.side, self.side_dir, self.valid_dirs = None, None, []
         raw, pos, yaw = state_vector(obs)
         imgs = {"front": self._image(obs["front"]), "head": self._image(obs["body"]), "wrist": self._image(obs["wrist"])}
-        d = self.tf({**imgs, "state": raw, "prompt": str(obs["prompt"])})
+        flip = self.mirror and self.side is not None and self.side < 0
+        raw_in, pos_in, yaw_in, prev_in, lib = raw, pos, yaw, self.prev, self.lib
+        if flip:  # goal frame: the world reflected y -> -y (mm_episodes, --mirror)
+            imgs = {k: mm_episodes.mirror_image(v) for k, v in imgs.items()}
+            raw_in, pos_in, yaw_in = mm_episodes.mirror_pose(raw, pos, yaw)
+            prev_in = None if self.prev is None else mm_episodes.mirror_pose(*self.prev)
+            lib = self.lib_m
+        d = self.tf({**imgs, "state": raw_in, "prompt": str(obs["prompt"])})
         batch = {k: (v[None] if not isinstance(v, dict) else {kk: vv[None] for kk, vv in v.items()}) for k, v in d.items()}
         batch = train_rmbench.to_device(
             {k: (torch.from_numpy(np.asarray(v)) if not isinstance(v, dict)
@@ -112,7 +128,10 @@ class Go2RealPolicy(base_policy.BasePolicy):
             self.dev,
         )  # fmt: skip
         observation = _model.Observation.from_dict(batch)
-        st = mm_episodes.step_inputs(raw, pos, yaw, self.prev, self.dt, self.lib, np.asarray(d["state"]), self.cfg, self.desc)
+        st = mm_episodes.step_inputs(raw_in, pos_in, yaw_in, prev_in, self.dt, lib, np.asarray(d["state"]), self.cfg, self.desc)
+        if self.mirror and self.side is not None:  # after the latch: goal token = the latched direction in the goal frame, valid
+            st["goal_tf"] = np.array([self.side_dir[0], abs(self.side_dir[1]), 1.0], np.float32)
+            st["goal_tf_on"] = np.True_
         st = {k: torch.as_tensor(np.asarray(v))[None].to(self.dev) for k, v in st.items()}
         torch.cuda.synchronize()
         t_pre = time.monotonic()
@@ -124,6 +143,9 @@ class Go2RealPolicy(base_policy.BasePolicy):
         self.updates += 1
         upper, base = mm_episodes.unnormalize_actions(act_u[0].float().cpu().numpy(), act_b[0].float().cpu().numpy(), self.stats)
         base = base.copy()
+        if flip:  # back to the real body frame
+            upper = upper * mm_episodes.UPPER_MIRROR
+            base = base * mm_episodes.BASE_MIRROR[: base.shape[1]]
         base[:, :3] = np.clip(base[:, :3], -BASE_LIMITS, BASE_LIMITS)
         if base.shape[1] > 4:
             base[:, 4] = np.clip(base[:, 4], -PITCH_LIMIT, PITCH_LIMIT)
@@ -131,21 +153,36 @@ class Go2RealPolicy(base_policy.BasePolicy):
         gripper = np.clip(1.0 - upper[:, 9], 0.0, 1.0)  # training label = 1 - open fraction
         readout = self.phase_texts[int((out.phase_z[0].float().cpu() @ self.phase_emb.T).argmax())]
         aff = out.aff_points[0].float().cpu().numpy()
+        if flip:
+            aff = aff.copy()
+            aff[..., 1] *= -1
         goal = None
         if out.goal_point is not None:  # v3 goal head: target in the body frame + P(ahead)
             goal = np.concatenate([out.goal_point[0].float().cpu().numpy(), [float(torch.sigmoid(out.goal_logit[0].float()))]])
+            if flip:
+                goal[1] *= -1
             logging.info("update %d: goal xy=(%.2f, %.2f) p_valid=%.2f", self.updates, goal[0], goal[1], goal[3])
         goal_dir = None
         if getattr(out, "goal_dir", None) is not None:  # v4: direction other candidate -> target (body frame, y = left)
-            goal_dir = out.goal_dir[0].float().cpu().numpy()
+            goal_dir = out.goal_dir[0].float().cpu().numpy().copy()
+            if flip:
+                goal_dir[1] *= -1
             logging.info("update %d: goal_dir=(%.2f, %.2f)", self.updates, goal_dir[0], goal_dir[1])
+        if self.mirror and self.side is None and goal is not None and goal_dir is not None and goal[3] > 0.5:
+            self.valid_dirs.append(goal_dir)
+            if len(self.valid_dirs) >= self.latch_n:
+                mean = np.mean(self.valid_dirs, 0)
+                self.side = float(obs.get("force_side") or (1.0 if mean[1] >= 0 else -1.0))
+                self.side_dir = mean / max(float(np.linalg.norm(mean)), 1e-6)
+                logging.info("update %d: SIDE LATCHED %+d (mean goal_dir %s over %d valid updates%s)", self.updates, self.side,
+                             np.round(mean, 2), len(self.valid_dirs), ", forced" if obs.get("force_side") else "")  # fmt: skip
         logging.info("update %d: pre %.0f ms, model %.0f ms", self.updates, (t_pre - t_start) * 1e3, (t_model - t_pre) * 1e3)
         logging.info("update %d: slow_written=%s nav=%s obj=%s base0=%s tcp0=%s open0=%.2f | %s", self.updates,
                      bool(out.slow_written[0]), np.round(aff[0], 2), np.round(aff[1], 2), np.round(base[0], 2),
                      np.round(upper[0, 0:3], 3), float(gripper[0]), readout)  # fmt: skip
         return {"tcp": upper[:, 0:3].astype(np.float32), "tcp_rot": rot.astype(np.float32), "gripper": gripper.astype(np.float32),
                 "base": base.astype(np.float32), "slow_readout": readout, "aff": aff.astype(np.float32),
-                **({"goal": goal.astype(np.float32)} if goal is not None else {}),
+                "side": float(self.side or 0.0), **({"goal": goal.astype(np.float32)} if goal is not None else {}),
                 **({"goal_dir": goal_dir.astype(np.float32)} if goal_dir is not None else {})}  # fmt: skip
 
 

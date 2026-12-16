@@ -69,6 +69,25 @@ def yaw_mat(yaw) -> np.ndarray:
     return np.stack([np.stack([c, -s, z], -1), np.stack([s, c, z], -1), np.stack([z, z, o], -1)], -2)
 
 
+# Left/right mirror (v5, real Go2Plus): reflection y -> -y of the body frame.  A rotation R becomes M R M (M = diag(1, -1, 1)),
+# so its rot6d columns (a, b) become (a0, -a1, a2, -b0, b1, -b2); Piper joints 1, 4 and 6 change sign (checked with arm_ik's
+# FK: the mirrored joints give the mirrored link6 pose to < 0.01 mm); body vy and yaw rate change sign.
+ROT6D_MIRROR = np.array([1, -1, 1, -1, 1, -1], np.float32)
+STATE_MIRROR = np.concatenate([[1, -1, 1], ROT6D_MIRROR, [1], [-1, 1, 1, -1, 1, -1], [1, -1, -1], [1]]).astype(np.float32)
+UPPER_MIRROR = np.concatenate([[1, -1, 1], ROT6D_MIRROR, [1]]).astype(np.float32)
+BASE_MIRROR = np.array([1, -1, -1, 1, 1], np.float32)  # vx, vy, yaw rate, height, pitch
+Q_MIRROR = STATE_MIRROR[10:16]
+
+
+def mirror_pose(state, pos, yaw):
+    """Mirrored (state [20], world base position, yaw): the world is reflected about its x axis."""
+    return state * STATE_MIRROR, np.asarray(pos) * np.array([1.0, -1.0, 1.0])[: len(pos)], -float(yaw)
+
+
+def mirror_image(x: np.ndarray) -> np.ndarray:
+    return np.ascontiguousarray(np.asarray(x)[:, ::-1])
+
+
 @dataclasses.dataclass
 class Library:
     """Fixed reachable-pose library: demonstrated arm configurations and their body-frame EEF poses."""
@@ -88,6 +107,11 @@ class Library:
         q = q_all[idx]
         margin = np.clip((np.minimum(q - q_lo, q_hi - q) / np.maximum(q_hi - q_lo, 1e-6)).min(-1) * 2, 0, 1)
         return cls(q, state[idx, 0:3], rot6d_to_mat(state[idx, 3:9]), margin, q_lo, q_hi)
+
+    def mirrored(self) -> "Library":
+        lo, hi = self.q_lo * Q_MIRROR, self.q_hi * Q_MIRROR
+        return Library(self.q * Q_MIRROR, self.pos * np.array([1.0, -1.0, 1.0]), self.rot * np.array([1.0, -1.0, 1.0])[:, None] *
+                       np.array([1.0, -1.0, 1.0])[None, :], self.margin, np.minimum(lo, hi), np.maximum(lo, hi))  # fmt: skip
 
     def cost(self, state: np.ndarray) -> np.ndarray:
         return np.abs(self.q - state[ARM_Q]).max(-1) / QDOT_MAX
@@ -189,7 +213,8 @@ def step_inputs(state, base_pos, base_yaw, prev, dt: float, lib: Library, state_
 
 class MMEpisodeSequences(torch.utils.data.Dataset):
     def __init__(self, data_dir: str, frame_transform, cfg, lib: Library, *, stride: int = 50, horizon: int = 50,
-                 train: bool = True, decision_weight: float = 1.0, swap_prob: float = 0.0, tf_prob: float = 0.0):  # fmt: skip
+                 train: bool = True, decision_weight: float = 1.0, swap_prob: float = 0.0, tf_prob: float = 0.0,
+                 mirror: bool = False, latch_n: int = 3):  # fmt: skip
         self.dir = data_dir
         self.meta = dict(np.load(f"{data_dir}/meta.npz"))
         self.tf, self.cfg, self.lib = frame_transform, cfg, lib
@@ -212,6 +237,10 @@ class MMEpisodeSequences(torch.utils.data.Dataset):
         self.phase_group = pl["group"]
         self.swap_id = pl["swap_id"] if "swap_id" in pl else None
         self.swap_prob, self.tf_prob = swap_prob, tf_prob
+        self.mirror, self.latch_n = mirror, latch_n
+        self.lib_m = lib.mirrored() if mirror else None
+        if mirror and "ep_dir" not in self.meta:
+            raise ValueError(f"mirror needs prep_go2real.py v4 data (ep_dir): {data_dir}")
         m = self.meta
         self.donors = [[] for _ in range(len(m["ep_index"]))]
         if "ep_dir" in m and self.swap_id is not None:
@@ -240,9 +269,20 @@ class MMEpisodeSequences(torch.utils.data.Dataset):
             donor = int(np.random.choice(self.donors[i]))
             d0, dn, du = int(m["ep_start"][donor]), int(m["ep_len"][donor]), int(m["ep_card_until"][donor])
         tf_on = donor is not None or (self.train and np.random.rand() < self.tf_prob)
+        # v5 goal frame: from the update after the latch_n-th valid one, episodes whose target is on the RIGHT of the other
+        # candidate are mirrored (images, state, motion, actions, points), so after the latch the target is always on the left;
+        # the server latches the side from the goal head's first latch_n valid updates and mirrors the same way
+        side, j0 = 0.0, len(frames)
+        if self.mirror and m["ep_dir_known"][i] and abs(float(m["ep_dir"][i][1])) > 0.3:
+            side = float(np.sign(m["ep_dir"][i][1]))
+            vidx = np.flatnonzero(m["goal_valid"][s0 + frames])
+            if len(vidx) >= self.latch_n:
+                j0 = int(vidx[self.latch_n - 1]) + 1
+        active = np.arange(len(frames)) >= j0
+        flip = active & (side < 0)
         obs, steps, base = [], [], []
         prev = None
-        for t in frames:
+        for j, t in enumerate(frames):
             row = int(m["img_row"][s0 + t])
             if donor is not None and t < int(m["ep_card_until"][i]):  # card swap: the other colour's card frames
                 td = min(int(t), du - 1, dn - 1) // self.img_every * self.img_every
@@ -250,25 +290,41 @@ class MMEpisodeSequences(torch.utils.data.Dataset):
             chunk = np.clip(np.arange(t, t + self.horizon), 0, n - 1)
             acts = np.concatenate([upper_chunk(m, s0, n, int(t), self.horizon), m["base_cmd"][s0 + chunk]], 1)
             raw = m["state"][s0 + t]
-            d = self.tf({**{k: v[row] for k, v in self._img.items()}, "state": raw, "actions": acts, "prompt": self.ep_prompt[i]})
+            pos, yaw = m["pos"][s0 + t], float(m["yaw"][s0 + t])
+            imgs = {k: v[row] for k, v in self._img.items()}
+            raw_in, pos_in, yaw_in, prev_in, lib = raw, pos, yaw, prev, self.lib
+            if flip[j]:
+                imgs = {k: mirror_image(v) for k, v in imgs.items()}
+                acts = acts.copy()
+                acts[:, :UPPER_DIMS] *= UPPER_MIRROR
+                acts[:, UPPER_DIMS:] *= BASE_MIRROR[: acts.shape[1] - UPPER_DIMS]
+                raw_in, pos_in, yaw_in = mirror_pose(raw, pos, yaw)
+                prev_in = None if prev is None else mirror_pose(*prev)
+                lib = self.lib_m
+            d = self.tf({**imgs, "state": raw_in, "actions": acts, "prompt": self.ep_prompt[i]})
             b = np.zeros_like(d["actions"])
             b[:, : self.base_dims] = d["actions"][:, UPPER_DIMS : UPPER_DIMS + self.base_dims]
             d["actions"][:, UPPER_DIMS:] = 0.0
             base.append(b)
             obs.append(d)
-            pos, yaw = m["pos"][s0 + t], float(m["yaw"][s0 + t])
-            steps.append(step_inputs(raw, pos, yaw, prev, self.dt, self.lib, np.asarray(d["state"]), self.cfg, self.desc))
+            steps.append(step_inputs(raw_in, pos_in, yaw_in, prev_in, self.dt, lib, np.asarray(d["state"]), self.cfg, self.desc))
             if "ep_dir" in m:  # teacher-forced goal token: the TRUE target of the recorded actions
                 gv = float(m["goal_valid"][s0 + t])
                 steps[-1]["goal_tf"] = np.array([*(m["ep_dir"][i] * m["ep_dir_known"][i]), gv], np.float32)
                 steps[-1]["goal_tf_on"] = np.bool_(tf_on)
+                if active[j]:  # after the latch: the latched direction in the goal frame (target on the left), valid
+                    dx, dy = (float(v) for v in m["ep_dir"][i])
+                    steps[-1]["goal_tf"] = np.array([dx, abs(dy), 1.0], np.float32)
+                    steps[-1]["goal_tf_on"] = np.True_
             prev = (raw, pos, yaw)
         u = len(frames)
         ph = self.phase_frame[s0 + frames]
         if donor is not None:
             ph = np.where(ph >= 0, self.swap_id[np.maximum(ph, 0)], ph)
+        aff = m["aff_point"][s0 + frames].astype(np.float32)
+        aff[flip, ..., 1] *= -1
         labels = {
-            "aff_point": m["aff_point"][s0 + frames].astype(np.float32),
+            "aff_point": aff,
             "aff_present": np.ones((u, 2), bool),
             "aff_use_valid": m["aff_use_valid"][s0 + frames],
             "aff_obs_valid": m["aff_use_valid"][s0 + frames],  # unused by v1.11 (layout parity)
@@ -277,6 +333,7 @@ class MMEpisodeSequences(torch.utils.data.Dataset):
         }
         if "goal_point" in m:
             labels["goal_point"] = m["goal_point"][s0 + frames].astype(np.float32)
+            labels["goal_point"][flip, 1] *= -1
             labels["goal_valid"] = m["goal_valid"][s0 + frames].astype(bool)
             labels["fm_weight"] = np.where(m["decision"][s0 + frames], self.decision_weight, 1.0).astype(np.float32)
             labels["goal_pt_mask"] = labels["goal_valid"] & (donor is None)
@@ -288,8 +345,9 @@ class MMEpisodeSequences(torch.utils.data.Dataset):
         if "ep_dir" in m:
             sign = -1.0 if donor is not None else 1.0
             labels["goal_dir"] = np.tile(sign * m["ep_dir"][i], (u, 1)).astype(np.float32)
-            labels["goal_dir_known"] = labels["goal_valid"] & bool(m["ep_dir_known"][i])
+            labels["goal_dir_known"] = labels["goal_valid"] & bool(m["ep_dir_known"][i]) & ~active  # decided: no loss after the latch
             labels["swapped"] = np.full(u, donor is not None)
+            labels["mirrored"] = flip
         return {
             "obs": obs,
             "base_actions": np.stack(base),

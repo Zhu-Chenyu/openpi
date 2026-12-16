@@ -172,6 +172,11 @@ def main():
                     help="magicsim_mm v4 data: probability of the card-swap augmentation per episode (mm_episodes)")
     ap.add_argument("--tf_prob", type=float, default=0.0,
                     help="--goal_dir: share of the NOT swapped episodes whose goal token is teacher-forced (swapped: always)")
+    ap.add_argument("--mirror", action="store_true",
+                    help="v5 goal frame (magicsim_mm v4 data): after the latch (--latch_n valid updates) episodes whose target is "
+                    "right of the other candidate are mirrored left/right, so the action heads always see the target on the left; "
+                    "the server latches the side from the goal head and mirrors the same way")
+    ap.add_argument("--latch_n", type=int, default=3, help="--mirror: valid updates before the side is latched")
     ap.add_argument("--decision_weight", type=float, default=1.0,
                     help="magicsim_mm: flow-loss weight of the decision updates (prep_go2real.py 'decision'), others 1")
     ap.add_argument("--init_frames", type=int, default=0, help="frames the --init_ckpt run had seen (logging offset)")
@@ -235,9 +240,12 @@ def main():
         np.save(f"{out_dir}/nav_base_desc.npy", parts[0].desc)  # the eval server's e_b input
     elif mm:
         parts = [mm_episodes.MMEpisodeSequences(d, tf, mb_cfg, lib, stride=args.stride, decision_weight=args.decision_weight,
-                                                swap_prob=args.swap_prob, tf_prob=args.tf_prob) for d in data_dirs]  # fmt: skip
+                                                swap_prob=args.swap_prob, tf_prob=args.tf_prob, mirror=args.mirror,
+                                                latch_n=args.latch_n) for d in data_dirs]  # fmt: skip
         if mb_cfg.goal and not all("goal_point" in p.meta for p in parts):
             raise ValueError("--goal: the data has no goal labels (re-run prep_go2real.py)")
+        if args.mirror and not args.goal_dir:
+            raise ValueError("--mirror needs --goal_dir (the side comes from the goal head's direction)")
         if args.goal_dir and not all("ep_dir" in p.meta for p in parts):
             raise ValueError("--goal_dir: the data has no ep_dir labels (re-run prep_go2real.py v4)")
         logging.info("card swap: %s", ", ".join(f"{sum(map(bool, p.donors))}/{len(p)} episodes have donors" for p in parts))
